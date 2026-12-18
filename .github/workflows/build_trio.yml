@@ -172,24 +172,50 @@ jobs:
           # "cancelled" rather than completing successfully first.
           sleep 300
 
-  # Checks if Distribution certificate is present and valid, optionally nukes and
-  # creates new certs if the repository variable ENABLE_NUKE_CERTS == 'true'
-  # only run if a build is planned
+  # Normal builds verify existing signing without issuing or revoking certificates.
+  # Certificate changes remain in the standalone Create Certificates workflow.
   check_certs:
-      needs: [check_status]
-      name: Check certificates
-      uses: ./.github/workflows/create_certs.yml
-      secrets: inherit
-      if: |
-        github.event_name == 'workflow_dispatch' ||
-          (vars.SCHEDULED_BUILD != 'false' && needs.check_status.outputs.IS_SECOND_IN_MONTH == 'true') ||
-          (vars.SCHEDULED_SYNC != 'false' && needs.check_status.outputs.NEW_COMMITS == 'true' )
+    needs: [check_status]
+    name: Check existing certificates
+    runs-on: macos-26-intel
+    permissions:
+      contents: read
+    if: |
+      github.event_name == 'workflow_dispatch' ||
+        (vars.SCHEDULED_BUILD != 'false' && needs.check_status.outputs.IS_SECOND_IN_MONTH == 'true') ||
+        (vars.SCHEDULED_SYNC != 'false' && needs.check_status.outputs.NEW_COMMITS == 'true' )
+    env:
+      TEAMID: ${{ secrets.TEAMID }}
+      GH_PAT: ${{ secrets.GH_PAT }}
+      GH_TOKEN: ${{ secrets.GH_PAT }}
+      MATCH_PASSWORD: ${{ secrets.MATCH_PASSWORD }}
+      FASTLANE_KEY_ID: ${{ secrets.FASTLANE_KEY_ID }}
+      FASTLANE_ISSUER_ID: ${{ secrets.FASTLANE_ISSUER_ID }}
+      FASTLANE_KEY: ${{ secrets.FASTLANE_KEY }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Install Project Dependencies
+        run: bundle install
+      - name: Install existing signing materials read only
+        run: bundle exec fastlane validate_secrets
+      - name: Verify Apple Distribution identity
+        run: |
+          if ! security find-identity -v -p codesigning | grep -q 'Apple Distribution:'; then
+            echo "::error::No usable Apple Distribution signing identity after read-only Match."
+            exit 1
+          fi
+      - name: Confirm Apple lists an unexpired distribution certificate
+        run: |
+          bundle exec fastlane check_and_renew_certificates
+          grep -qx false fastlane/new_certificate_needed.txt || grep -qx false new_certificate_needed.txt
 
   # Builds Trio
   build:
     name: Build
     needs: [check_certs, check_status]
-    runs-on: macos-26
+    runs-on: macos-26-intel
     permissions:
       contents: write
     if:
@@ -275,6 +301,7 @@ jobs:
       - name: Fastlane Build & Archive
         run: bundle exec fastlane build_trio
         env:
+          MATCH_READONLY: 'true'
           TEAMID: ${{ secrets.TEAMID }}
           GH_PAT: ${{ secrets.GH_PAT }}
           FASTLANE_KEY_ID: ${{ secrets.FASTLANE_KEY_ID }}
