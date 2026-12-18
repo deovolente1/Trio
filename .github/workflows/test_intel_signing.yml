@@ -1,0 +1,44 @@
+name: Trio Intel signing check (read only)
+on:
+  push:
+    branches: ['test/trio-intel-signing']
+    paths: ['.github/workflows/test_intel_signing.yml']
+permissions:
+  contents: read
+env:
+  TEAMID: ${{ secrets.TEAMID }}
+  GH_PAT: ${{ secrets.GH_PAT }}
+  GH_TOKEN: ${{ secrets.GH_PAT }}
+  MATCH_PASSWORD: ${{ secrets.MATCH_PASSWORD }}
+  FASTLANE_KEY_ID: ${{ secrets.FASTLANE_KEY_ID }}
+  FASTLANE_ISSUER_ID: ${{ secrets.FASTLANE_ISSUER_ID }}
+  FASTLANE_KEY: ${{ secrets.FASTLANE_KEY }}
+
+jobs:
+  intel_signing:
+    name: Verify existing distribution signing on Intel
+    runs-on: macos-26-intel
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Verify runner
+        run: |
+          test "$(uname -m)" = x86_64
+          xcodebuild -version
+      - name: Install existing Fastlane dependencies
+        run: bundle install
+      - name: Install existing signing materials read only
+        run: bundle exec fastlane validate_secrets
+      - name: Verify macOS recognizes a usable distribution signing identity
+        run: |
+          if ! security find-identity -v -p codesigning | grep -q 'Apple Distribution:'; then
+            echo "::error::No usable Apple Distribution signing identity after read-only Match."
+            exit 1
+          fi
+          echo "Apple Distribution signing identity verified."
+      - name: Confirm Apple lists an unexpired distribution certificate
+        run: |
+          bundle exec fastlane check_and_renew_certificates
+          grep -qx false fastlane/new_certificate_needed.txt || grep -qx false new_certificate_needed.txt
