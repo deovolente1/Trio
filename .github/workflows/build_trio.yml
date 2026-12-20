@@ -1,11 +1,15 @@
 name: 4. Build Trio
 run-name: Build Trio (${{ github.ref_name }})
 on:
-  workflow_dispatch:
   schedule:
-    # Check for updates every Sunday
-    #   Later logic builds if there are updates or if it is the 2nd Sunday of the month
-    - cron: "43 6 * * 0" # Sunday at UTC 06:43
+    - cron: '43 6 * * 0'
+  workflow_dispatch:
+  workflow_call:
+    inputs:
+      run_type:
+        description: "manual (always build) or weekly (build only if there are updates or a monthly build is due)"
+        type: string
+        default: manual
 
 env:
   GH_PAT: ${{ secrets.GH_PAT }}
@@ -16,7 +20,7 @@ env:
 jobs:
   # use a single runner for these sequential steps
   check_status:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     name: Check status to decide whether to build
     permissions:
       contents: write
@@ -54,8 +58,32 @@ jobs:
               echo "The GH_PAT secret does not have a known token format."
             fi
             
-            # Attempt to capture the x-oauth-scopes scopes of the token.
-            if ! scopes=$(curl -sS -f -I -H "Authorization: token $GH_PAT" https://api.github.com | { grep -i '^x-oauth-scopes:' || true; } | cut -d ' ' -f2- | tr -d '\r'); then
+            # No curl -f: a rate-limited token returns 403 and is not an invalid token.
+            if headers=$(curl -sS -I -H "Authorization: token $GH_PAT" https://api.github.com | tr -d '\r'); then
+              status=$(awk 'NR == 1 { print $2 }' <<< "$headers")
+            else
+              status=""
+            fi
+            header() { { grep -i "^$1:" <<< "$headers" || true; } | head -n 1 | cut -d ' ' -f2-; }
+            scopes=$(header x-oauth-scopes)
+            rate_limit=$(header x-ratelimit-limit)
+            rate_remaining=$(header x-ratelimit-remaining)
+            rate_reset=$(header x-ratelimit-reset)
+            retry_after=$(header retry-after)
+
+            if [ -z "$status" ]; then
+              failed=true
+              echo "::error::Unable to reach GitHub to check the GH_PAT secret. This is usually a temporary network or GitHub problem. Check https://www.githubstatus.com and try again."
+            elif [[ $status == 403 || $status == 429 ]] && [[ $rate_remaining == 0 && -n $rate_reset ]]; then
+              failed=true
+              reset_time=$(date -u -d "@$rate_reset" '+%H:%M UTC' 2>/dev/null || date -u -r "$rate_reset" '+%H:%M UTC')
+              minutes=$(( (rate_reset - $(date -u +%s) + 59) / 60 ))
+              echo "::error::GitHub accepted the GH_PAT secret, but the GitHub account it belongs to has used up its hourly GitHub API allowance (${rate_limit:-5000} requests per hour). Other workflows, scripts or tools that use the same account count toward this allowance. Nothing needs to change in your secrets. Try again after $reset_time (in about $minutes minutes)."
+            elif [[ $status == 403 || $status == 429 ]] && [[ -n $retry_after ]]; then
+              failed=true
+              minutes=$(( (retry_after + 59) / 60 ))
+              echo "::error::GitHub is temporarily limiting requests made with the GH_PAT secret because too many were made in a short time. Nothing needs to change in your secrets. Try again in about $minutes minutes."
+            elif [[ ! $status =~ ^2 ]]; then
               failed=true
               if [ $unknown_format ]; then
                 echo "::error::Unable to connect to GitHub using the GH_PAT secret. Verify that it is set correctly (including the 'ghp_' or 'github_pat_' prefix) and try again."
@@ -84,6 +112,32 @@ jobs:
           # Exit unsuccessfully if secret validation failed.
           if [ $failed ]; then
             exit 2
+          fi
+
+      - name: Validate Match-Secrets
+        env:
+          GH_TOKEN: ${{ secrets.GH_PAT }}
+        run: |
+          # Ensure that gh exit codes are handled when output is piped.
+          set -o pipefail
+
+          # If a Match-Secrets repository does not exist, attempt to create one.
+          if ! visibility=$(gh repo view ${{ github.repository_owner }}/Match-Secrets --json visibility | jq --raw-output '.visibility | ascii_downcase'); then
+            echo "A '${{ github.repository_owner }}/Match-Secrets' repository could not be found using the GH_PAT secret. Attempting to create one..."
+
+            # Create a private Match-Secrets repository and verify that it exists and that it is private.
+            if gh repo create ${{ github.repository_owner }}/Match-Secrets --private >/dev/null && [ "$(gh repo view ${{ github.repository_owner }}/Match-Secrets --json visibility | jq --raw-output '.visibility | ascii_downcase')" == "private" ]; then
+              echo "Created a private '${{ github.repository_owner }}/Match-Secrets' repository."
+            else
+              echo "::error::Unable to create a private '${{ github.repository_owner }}/Match-Secrets' repository. Create a private 'Match-Secrets' repository manually and try again. If a private 'Match-Secrets' repository already exists, verify that the token permissions of the GH_PAT are set correctly (or update them) at https://github.com/settings/tokens and try again."
+              exit 2
+            fi
+          # Otherwise, if a Match-Secrets repository exists, but it is public, fail.
+          elif [[ "$visibility" == "public" ]]; then
+            echo "::error::A '${{ github.repository_owner }}/Match-Secrets' repository was found, but it is public. Change the repository visibility to private (or delete it) and try again. If necessary, a private repository will be created for you."
+            exit 2
+          else
+            echo "Found a private '${{ github.repository_owner }}/Match-Secrets' repository to use."
           fi
 
       - name: Checkout target repo
@@ -148,17 +202,17 @@ jobs:
             echo "is_second_instance=false" >> "$GITHUB_OUTPUT"
           fi
 
-  # When a scheduled run finds nothing new to build, cancel the run so it shows
+  # When a weekly run finds nothing new to build, cancel the run so it shows
   # as "cancelled" instead of "success" — a green check should always mean a
   # new build was made.
   cancel_when_no_build:
     needs: check_status
     name: Cancel run when there is nothing to build
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     permissions:
       actions: write
     if: |
-      github.event_name == 'schedule' &&
+      (github.event_name == 'schedule' || inputs.run_type == 'weekly') &&
         !(vars.SCHEDULED_BUILD != 'false' && needs.check_status.outputs.IS_SECOND_IN_MONTH == 'true') &&
         !(vars.SCHEDULED_SYNC != 'false' && needs.check_status.outputs.NEW_COMMITS == 'true')
     steps:
@@ -172,60 +226,31 @@ jobs:
           # "cancelled" rather than completing successfully first.
           sleep 300
 
-  # Normal builds verify existing signing without issuing or revoking certificates.
-  # Certificate changes remain in the standalone Create Certificates workflow.
-  check_certs:
+  # Builds Trio with existing signing materials only.
+  build:
+    name: Build
     needs: [check_status]
-    name: Check existing certificates
-    runs-on: macos-26-intel
+    runs-on: xcode-27
     permissions:
-      contents: read
-    if: |
-      github.event_name == 'workflow_dispatch' ||
-        (vars.SCHEDULED_BUILD != 'false' && needs.check_status.outputs.IS_SECOND_IN_MONTH == 'true') ||
-        (vars.SCHEDULED_SYNC != 'false' && needs.check_status.outputs.NEW_COMMITS == 'true' )
+      contents: write
+    outputs:
+      stage: ${{ steps.after_build.outputs.stage }}
     env:
       TEAMID: ${{ secrets.TEAMID }}
       GH_PAT: ${{ secrets.GH_PAT }}
-      GH_TOKEN: ${{ secrets.GH_PAT }}
-      MATCH_PASSWORD: ${{ secrets.MATCH_PASSWORD }}
       FASTLANE_KEY_ID: ${{ secrets.FASTLANE_KEY_ID }}
       FASTLANE_ISSUER_ID: ${{ secrets.FASTLANE_ISSUER_ID }}
       FASTLANE_KEY: ${{ secrets.FASTLANE_KEY }}
-    steps:
-      - uses: actions/checkout@v5
-        with:
-          persist-credentials: false
-      - name: Install Project Dependencies
-        run: bundle install
-      - name: Install existing signing materials read only
-        run: bundle exec fastlane validate_secrets
-      - name: Verify Apple Distribution identity
-        run: |
-          if ! security find-identity -v -p codesigning | grep -q 'Apple Distribution:'; then
-            echo "::error::No usable Apple Distribution signing identity after read-only Match."
-            exit 1
-          fi
-      - name: Confirm Apple lists an unexpired distribution certificate
-        run: |
-          bundle exec fastlane check_and_renew_certificates
-          grep -qx false fastlane/new_certificate_needed.txt || grep -qx false new_certificate_needed.txt
-
-  # Builds Trio
-  build:
-    name: Build
-    needs: [check_certs, check_status]
-    runs-on: macos-26-intel
-    permissions:
-      contents: write
+      MATCH_PASSWORD: ${{ secrets.MATCH_PASSWORD }}
+      MATCH_READONLY: 'true'
     if:
-      | # builds with manual start; if scheduled: once a month or when new commits are found
-      github.event_name == 'workflow_dispatch' ||
+      | # weekly: only once a month or when new commits are found
+      (github.event_name != 'schedule' && inputs.run_type != 'weekly') ||
         (vars.SCHEDULED_BUILD != 'false' && needs.check_status.outputs.IS_SECOND_IN_MONTH == 'true') ||
         (vars.SCHEDULED_SYNC != 'false' && needs.check_status.outputs.NEW_COMMITS == 'true' )
     steps:
       - name: Select Xcode version
-        run: "sudo xcode-select --switch /Applications/Xcode_26.5.app/Contents/Developer"
+        run: "sudo xcode-select --switch /Applications/Xcode_27.0.app/Contents/Developer"
       
       - name: Checkout Repo for building
         uses: actions/checkout@v5
@@ -299,26 +324,22 @@ jobs:
 
       # Build signed Trio IPA file
       - name: Fastlane Build & Archive
+        id: build
+        continue-on-error: true
         run: bundle exec fastlane build_trio
-        env:
-          MATCH_READONLY: 'true'
-          TEAMID: ${{ secrets.TEAMID }}
-          GH_PAT: ${{ secrets.GH_PAT }}
-          FASTLANE_KEY_ID: ${{ secrets.FASTLANE_KEY_ID }}
-          FASTLANE_ISSUER_ID: ${{ secrets.FASTLANE_ISSUER_ID }}
-          FASTLANE_KEY: ${{ secrets.FASTLANE_KEY }}
-          MATCH_PASSWORD: ${{ secrets.MATCH_PASSWORD }}
+
+      - name: Report failed build stage without changing signing
+        id: after_build
+        if: steps.build.outcome == 'failure'
+        run: |
+          stage=$(cat fastlane/build_stage.txt 2>/dev/null | tr -d '\r\n')
+          echo "stage=${stage:-unknown}" >> "$GITHUB_OUTPUT"
+          echo "::error::Trio build failed; existing certificates and profiles were not changed."
+          exit 1
 
       # Upload to TestFlight
       - name: Fastlane upload to TestFlight
         run: bundle exec fastlane release
-        env:
-          TEAMID: ${{ secrets.TEAMID }}
-          GH_PAT: ${{ secrets.GH_PAT }}
-          FASTLANE_KEY_ID: ${{ secrets.FASTLANE_KEY_ID }}
-          FASTLANE_ISSUER_ID: ${{ secrets.FASTLANE_ISSUER_ID }}
-          FASTLANE_KEY: ${{ secrets.FASTLANE_KEY }}
-          MATCH_PASSWORD: ${{ secrets.MATCH_PASSWORD }}
 
       # Upload Build artifacts
       - name: Upload build log, IPA and Symbol artifacts
@@ -329,3 +350,26 @@ jobs:
           path: |
             artifacts
             buildlog
+
+  validate:
+    name: Validate secrets after a failed build
+    needs: build
+    if: failure() && needs.build.outputs.stage == 'setup'
+    uses: ./.github/workflows/validate_secrets.yml
+    secrets: inherit
+
+  missing_runner:
+    name: Explain a missing runner
+    needs: [build, validate]
+    if: always() && (contains(needs.*.result, 'abandoned') || contains(needs.*.result, 'cancelled') || contains(needs.*.result, 'failure'))
+    runs-on: ubuntu-26.04
+    steps:
+      - name: Checkout the explanation action
+        uses: actions/checkout@v5
+        with:
+          sparse-checkout: .github/actions
+
+      - name: Explain a missing runner
+        uses: ./.github/actions/explain-missing-runner
+        with:
+          token: ${{ secrets.GH_PAT }}
