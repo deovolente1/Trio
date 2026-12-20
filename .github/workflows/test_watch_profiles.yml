@@ -1,0 +1,50 @@
+name: Trio v1.1.0 Watch profile preflight
+on:
+  push:
+    branches: ['test/trio-v110-watch-profiles']
+    paths: ['.github/workflows/test_watch_profiles.yml']
+permissions:
+  contents: read
+jobs:
+  preflight:
+    runs-on: macos-26-intel
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - run: bundle install
+      - name: Check existing Watch profiles without changing Apple signing
+        env:
+          TEAMID: ${{ secrets.TEAMID }}
+          GH_PAT: ${{ secrets.GH_PAT }}
+          MATCH_PASSWORD: ${{ secrets.MATCH_PASSWORD }}
+          FASTLANE_KEY_ID: ${{ secrets.FASTLANE_KEY_ID }}
+          FASTLANE_ISSUER_ID: ${{ secrets.FASTLANE_ISSUER_ID }}
+          FASTLANE_KEY: ${{ secrets.FASTLANE_KEY }}
+        run: |
+          ruby <<'RUBY'
+          path = 'fastlane/Fastfile'
+          source = File.read(path)
+          lane = <<~'LANE'
+            lane :verify_watch_profiles do
+              setup_ci
+              app_store_connect_api_key(key_id: FASTLANE_KEY_ID, issuer_id: FASTLANE_ISSUER_ID, key_content: FASTLANE_KEY)
+              root_id = ENV.fetch("BUNDLE_ID")
+              group = "group.#{root_id}.trio-app-group"
+              targets = { root_id => "Trio", "#{root_id}.watchkitapp" => "Trio Watch App", "#{root_id}.watchkitapp.TrioWatchComplication" => "Trio Watch Complication" }
+              match(type: "appstore", readonly: true, git_basic_authorization: Base64.strict_encode64("#{GITHUB_REPOSITORY_OWNER}:#{GH_PAT}"), app_identifier: targets.keys)
+              missing = targets.filter_map do |id, name|
+                path = ENV["sigh_#{id}_appstore_profile-path"]
+                profile = path && FastlaneCore::ProvisioningProfile.parse(path)
+                name unless Array(profile&.dig("Entitlements", "com.apple.security.application-groups")).include?(group)
+              end
+              UI.user_error!("Existing profiles missing the Trio App Group: #{missing.join(', ')}") unless missing.empty?
+              UI.success("All three existing profiles contain the Trio App Group.")
+            end
+          LANE
+          abort 'Unexpected Fastfile structure' unless source.match?(/^end\s*\z/)
+          File.write(path, source.sub(/^end\s*\z/, lane + "\nend\n"))
+          RUBY
+          ruby -c fastlane/Fastfile
+          bundle exec fastlane verify_watch_profiles
